@@ -333,6 +333,8 @@ function checkGrammage(ctx: Ctx, ref: AuditReference): AuditCheck[] {
 
 // ── Block extraction (ingredients, allergens) ────────────────────────────────
 
+const COMPONENT_START = /^[A-ZÀ-Ý][A-Za-zÀ-ÿ&'’ ]{1,40}?\s*:/;
+
 const STOP = /^(oil separation|do not consume|store in|store at|storage|avoid storing|allergen|packed|manufactured|marketed|best before|use by|net wt|net weight|mrp|batch|date of|customer care|fssai|lic no|nutritional|nutrition|serving|directions|shelf life|ingredients)\b/;
 
 function findHeading(rows: Row[], re: RegExp): { row: number; item: number } | null {
@@ -363,6 +365,7 @@ function collectBlock(rows: Row[], at: { row: number; item: number }, columnGap 
   const maxGap = Math.max(head.h, 4) * 3.6; // a blank line between two components is about two row pitches
   let prevY = row0.y;
   let inContains = false;
+  let afterContains = false;
   let xRef = x0; // follows the paragraph's left edge, which drifts on a tilted photo
 
   for (let r = at.row + 1, used = 1; r < rows.length && used < maxRows; r++, used++) {
@@ -380,10 +383,18 @@ function collectBlock(rows: Row[], at: { row: number; item: number }, columnGap 
     }
     const text = joinItems(group);
     if (STOP.test(normalize(text))) break;
+    // a CONTAINS statement ends the list, unless another component's list follows it ("Cheesy Jalapeño Dip: ...")
+    if (afterContains) {
+      if (!COMPONENT_START.test(text)) break;
+      afterContains = false;
+    }
     parts.push(text);
     prevY = row.y;
     if (/^CONTAINS\b/.test(text)) inContains = true;
-    if (inContains && /\.\s*$/.test(text)) break;
+    if (inContains && /\.\s*$/.test(text)) {
+      inContains = false;
+      afterContains = true;
+    }
   }
   return parts.join(" ").replace(/\s+/g, " ").trim();
 }
@@ -436,9 +447,14 @@ function segmentsOf(listText: string, ocr = false): { heading: string | null; bo
   return segs.filter((s) => s.body);
 }
 
-function splitList(text: string): { list: string; statement: string } {
-  const i = text.search(/\bCONTAINS\b/);
-  return i >= 0 ? { list: text.slice(0, i).trim(), statement: text.slice(i).trim() } : { list: text.trim(), statement: "" };
+// a CONTAINS statement runs to its full stop, or (if that's missing) to the next component's heading
+const CONTAINS_STATEMENT = /\bCONTAINS\b[\s\S]*?(?:\.|(?=\s+[A-ZÀ-Ý][A-Za-zÀ-ÿ&'’ ]{1,40}?\s*:\s)|$)/g;
+
+/** Separates the ingredient lists from their CONTAINS statements; a two-part pack has one of each per component. */
+function splitList(text: string): { list: string; statement: string; statements: string[] } {
+  const statements = findAll(CONTAINS_STATEMENT, text).map((m) => m[0].trim()).filter(Boolean);
+  const list = text.replace(CONTAINS_STATEMENT, " ").replace(/\s+/g, " ").trim();
+  return { list, statement: statements.join(" "), statements };
 }
 
 function topLevelItems(body: string): string[] {
@@ -458,10 +474,21 @@ function topLevelItems(body: string): string[] {
 }
 
 /**
- * OCR reads "a" as "o" ("Sugor", "Fot") and "ñ" as "fi"/"ii" ("Jalapefio"), so with OCR words that differ only in those are
- * the same word.
+ * Letters OCR commonly mistakes for each other: "a"/"o" ("Sugor", "Fot"), "ñ" as "fi"/"ii" ("Jalapefio"), "rn"/"m",
+ * "cl"/"d", "vv"/"w", "0"/"o", "1"/"i"/"l", "c"/"e". With OCR, words that differ only in these are the same word read badly,
+ * not a misspelling on the label.
  */
-const aoKey = (s: string) => s.replace(/(?<=[a-z])(fi|ii|ri)(?=o)/g, "n").replace(/o/g, "a");
+const aoKey = (s: string) =>
+  s
+    .toLowerCase()
+    .replace(/(?<=[a-z])(fi|ii|ri)(?=o)/g, "n")
+    .replace(/rn/g, "m")
+    .replace(/cl/g, "d")
+    .replace(/vv/g, "w")
+    .replace(/0/g, "o")
+    .replace(/[1i|!]/g, "l")
+    .replace(/o/g, "a")
+    .replace(/c/g, "e");
 
 function findTypos(textWords: string[], vocab: Set<string>, ignoreAO = false): { word: string; suggestion: string }[] {
   const vocabKeys = ignoreAO ? new Set(Array.from(vocab).map(aoKey)) : null;
@@ -563,8 +590,12 @@ function checkIngredients(ctx: Ctx, ref: AuditReference): AuditCheck[] {
   if (!head) {
     checks.push({ label: "Ingredients list", status: "warn", found: "No 'Ingredients' heading found in the label text" });
   } else {
-    const text = collectBlock(ctx.rows, head, ctx.ocr ? 60 : 20, blockLimit(ctx, ctx.rows[head.row].items[head.item].x, ctx.rows[head.row].y), 30, ctx.ocr ? 7 : 4);
-    const { list, statement } = splitList(text);
+    const xMax = blockLimit(ctx, ctx.rows[head.row].items[head.item].x, ctx.rows[head.row].y);
+    const text = collectBlock(ctx.rows, head, ctx.ocr ? 60 : 20, xMax, 40, ctx.ocr ? 7 : 4);
+    const { list, statements } = splitList(text);
+    // OCR can put the end of a line on a row of its own, which the column-aligned read drops; words anywhere in the block
+    // still count as present (they only rescue "missing" words, not the list's order or casing)
+    const nearbyTokens = new Set(ctx.ocr ? words(collectNearby(ctx.rows, head, xMax, 40)) : []);
     const segments = segmentsOf(list, ctx.ocr);
     const labelComponents = segments.filter((s) => s.heading).length;
     const sheet = splitList(ref.ingredients.replace(/\s+/g, " "));
@@ -575,7 +606,12 @@ function checkIngredients(ctx: Ctx, ref: AuditReference): AuditCheck[] {
     // OCR garbles words ("oatmeal" -> "oaneal"), so with OCR a word within a couple of letters counts as present
     const labelList = Array.from(labelTokens);
     const nearPresent = (w: string) => ctx.ocr && w.length >= 5 && labelList.some((l) => editDistance(w, l, w.length >= 7 ? 2 : 1) <= (w.length >= 7 ? 2 : 1));
-    const notPresent = sheetTokens.filter((w) => !hasWordForm(labelTokens, w) && !nearPresent(w));
+    // "ricebran" in the sheet is "rice bran" on the label, "anticaking" is "anti-caking": two label words written together
+    const labelWords = words(text);
+    const joined = new Set(labelWords.slice(1).map((w, i) => labelWords[i] + w));
+    const notPresent = sheetTokens.filter(
+      (w) => !hasWordForm(labelTokens, w) && !hasWordForm(nearbyTokens, w) && !hasWordForm(joined, w) && !nearPresent(w)
+    );
     // OCR also leaves damaged fragments of words ("min" for "mint", "suar" for "sugar", "foz" for "soy"): a missing word with
     // such a counterpart on the label (a word the sheet doesn't have) was read badly, which is not the same as being absent
     const sheetWordSet = new Set(sheetTokens);
@@ -646,18 +682,31 @@ function checkIngredients(ctx: Ctx, ref: AuditReference): AuditCheck[] {
       }
     }
 
-    // order of ingredients (descending by weight): compare the items both lists share
-    const sheetItems = sheetSegments.flatMap((s) => topLevelItems(s.body)).map(singularPhrase);
-    const labelItems = segments.flatMap((s) => topLevelItems(s.body)).map(singularPhrase);
-    const idx = sheetItems.map((i) => labelItems.indexOf(i)).filter((i, k) => i >= 0 && sheetItems.indexOf(sheetItems[k]) === k);
-    const shared = sheetItems.filter((i) => labelItems.includes(i));
-    if (shared.length >= 3) {
+    // order of ingredients (descending by weight): compare the items both lists share. A two-part pack is compared part by
+    // part (the sheet separates its parts with a blank line), so the dip's sugar isn't read as out of place in the chips' list.
+    const sheetParts = ref.ingredients
+      .split(/\n\s*\n/)
+      .map((s) => splitList(s.replace(/\s+/g, " ")).list.replace(/^[A-Za-z][A-Za-z&'’ -]{1,40}?\s*[-–:]\s+/, ""))
+      .filter(Boolean);
+    const pairs: [string[], string[]][] =
+      sheetParts.length > 1 && sheetParts.length === segments.length
+        ? sheetParts.map((s, i) => [topLevelItems(s).map(singularPhrase), topLevelItems(segments[i].body).map(singularPhrase)])
+        : [[sheetSegments.flatMap((s) => topLevelItems(s.body)).map(singularPhrase), segments.flatMap((s) => topLevelItems(s.body)).map(singularPhrase)]];
+    let compared = 0;
+    let orderIssue: string | null = null;
+    for (const [sheetItems, labelItems] of pairs) {
+      const firsts = sheetItems.filter((i, k) => sheetItems.indexOf(i) === k && labelItems.includes(i));
+      compared += firsts.length;
+      const idx = firsts.map((i) => labelItems.indexOf(i));
       const bad = idx.findIndex((v, k) => k > 0 && v < idx[k - 1]);
+      if (bad >= 0 && !orderIssue) orderIssue = `"${firsts[bad]}" comes before "${firsts[bad - 1]}" on the label`;
+    }
+    if (compared >= 3) {
       checks.push({
         label: "Ingredient order matches the sheet",
-        status: bad >= 0 ? "warn" : "pass",
-        found: bad >= 0 ? `"${shared[bad]}" comes before "${shared[bad - 1]}" on the label` : undefined,
-        note: bad >= 0 ? "Ingredients must be listed in descending order by weight." : undefined,
+        status: orderIssue ? "warn" : "pass",
+        found: orderIssue ?? undefined,
+        note: orderIssue ? "Ingredients must be listed in descending order by weight." : undefined,
       });
     }
 
@@ -689,7 +738,7 @@ function checkIngredients(ctx: Ctx, ref: AuditReference): AuditCheck[] {
 
     // SOP: ends with full stop (each component list, and the CONTAINS statement)
     const noStop = segments.filter((s) => !/\.\s*$/.test(s.body)).map((s) => s.heading ?? "Ingredient list");
-    const stmtNoStop = statement && !/\.\s*$/.test(statement);
+    const stmtNoStop = statements.some((s) => !/\.\s*$/.test(s));
     checks.push({
       label: "Ends with full stop",
       status: noStop.length || stmtNoStop ? "fail" : "pass",
@@ -702,7 +751,7 @@ function checkIngredients(ctx: Ctx, ref: AuditReference): AuditCheck[] {
     const typos = findTypos(words(text), ref.vocabulary, ctx.ocr);
     checks.push({
       label: "Ingredient spelling",
-      status: typos.length ? (ctx.ocr ? "warn" : "fail") : "pass",
+      status: typos.length ? "fail" : "pass",
       expected: typos.length ? typos.map((t) => t.suggestion).join(", ") : undefined,
       found: typos.length ? typos.map((t) => t.word).join(", ") : undefined,
       note: typos.length
@@ -1168,7 +1217,7 @@ function checkNutrition(ctx: Ctx, ref: AuditReference, notes: string[]): AuditCh
   }
   checks.push({
     label: "Nutrient names spelled correctly",
-    status: typos.length ? (ctx.ocr ? "warn" : "fail") : "pass",
+    status: typos.length ? "fail" : "pass",
     note: typos.length && ctx.ocr ? "The text was read by OCR, so this may be a misread: check the label." : undefined,
     expected: typos.length ? typos.map((t) => t.expected).join(", ") : undefined,
     found: typos.length ? typos.map((t) => t.found).join(", ") : undefined,
@@ -1468,10 +1517,26 @@ function checkAddresses(ctx: Ctx, ref: AuditReference): AuditCheck[] {
 
 // ── Entry point ──────────────────────────────────────────────────────────────
 
+/**
+ * OCR sometimes reads a table's name and value cells as one box ("Cholestrol 3.6mg"), which then matches no nutrient row.
+ * Split the trailing value off, sharing the box's width by character count.
+ */
+function splitNameValue(it: LabelItem): LabelItem[] {
+  const m = it.s.match(/^(.*[A-Za-z][A-Za-z)]*)\s+([<≤]?\d+(?:\.\d+)?\s*(?:kcal|kj|mg|mcg|gm|g|%))$/i);
+  if (!m || it.rotated) return [it];
+  const k = m[1].length / it.s.length;
+  const w1 = it.w * k;
+  const gap = it.w * (1 / it.s.length);
+  return [
+    { ...it, s: m[1], w: w1 },
+    { ...it, s: m[2], x: it.x + w1 + gap, w: Math.max(1, it.w - w1 - gap) },
+  ];
+}
+
 export function runRulesAudit(label: ExtractedLabel, ref: AuditReference): AuditReport {
   const ocr = label.source === "ocr";
   // OCR of a tilted or handheld photo gives sloping baselines; flatten the word positions so rows line up
-  const items = ocr ? flattenItems(label.items) : label.items;
+  const items = ocr ? flattenItems(label.items.flatMap(splitNameValue)) : label.items;
   const rows = buildRows(items, ocr ? 4.8 : 2.5);
   const ctx: Ctx = { rows, flat: rows.map(rowText).join(" "), views: buildViews(items, rows), ocr };
   const notes: string[] = [
@@ -1495,7 +1560,7 @@ export function runRulesAudit(label: ExtractedLabel, ref: AuditReference): Audit
   if (ocr) {
     // OCR drops small full stops and swaps look-alike letters, so those findings stay Review; a wrong value, name, price or
     // number that was read stays red, with a note to confirm it on the label
-    const fragile = /spelling|spelled|full stop|casing|capital|^product name/i;
+    const fragile = /full stop|casing|capital|^product name/i;
     for (const step of steps) {
       for (const c of step.checks) {
         if (c.status !== "fail") continue;
@@ -1503,7 +1568,7 @@ export function runRulesAudit(label: ExtractedLabel, ref: AuditReference): Audit
         else c.note ??= "Read by OCR: if this looks wrong, check it on the label.";
       }
     }
-    notes.push("Spelling and full-stop findings are marked Review because OCR often misreads them. Values that were read and don't match the sheet are marked Fail.");
+    notes.push("Full-stop and capitalisation findings are marked Review because OCR often misreads them. Spelling mistakes, and values that were read and don't match the sheet, are marked Fail.");
   }
 
   return {

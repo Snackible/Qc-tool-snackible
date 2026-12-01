@@ -18,6 +18,7 @@ export const NUTRIENTS: NutrientDef[] = [
   { key: "dietary_fibre_g", label: "Dietary Fibre", names: ["dietary fibre", "dietary fiber", "fibre", "fiber"], unit: "g", floor: 0.05 },
   { key: "total_fat_g", label: "Total Fat", names: ["total fat", "fat"], unit: "g", floor: 0.05 },
   { key: "saturated_fat_g", label: "Saturated Fat", names: ["saturated fat", "saturated fats", "sat fat"], unit: "g", floor: 0.05 },
+  { key: "unsaturated_fat_g", label: "Unsaturated Fat", names: ["unsaturated fat", "unsaturated fats"], unit: "g", floor: 0.05 },
   { key: "trans_fat_g", label: "Trans Fat", names: ["trans fat", "trans fats"], unit: "g", floor: 0.05 },
   { key: "cholesterol_mg", label: "Cholesterol", names: ["cholesterol"], unit: "mg", floor: 1 },
   { key: "sodium_mg", label: "Sodium", names: ["sodium"], unit: "mg", floor: 1 },
