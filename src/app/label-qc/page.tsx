@@ -7,6 +7,7 @@ import { extractPdfText, mergeLabels } from "../../lib/labelAudit/extract";
 import { multiFileToJpegs, openRenderer } from "../../lib/labelAudit/toImages";
 import { ocrCanvases } from "../../lib/labelAudit/ocr";
 import { preloadPaddleOcr } from "../../lib/labelAudit/paddleOcr";
+import { driveConfigured, pickFromDrive } from "../../lib/googleDrive";
 import { describeNutrition } from "../../lib/labelAudit/nutrients";
 import { PackOption, buildReference, buildVocabulary, packOptionsFor } from "../../lib/labelAudit/reference";
 import { labelHasText, runRulesAudit } from "../../lib/labelAudit/rules";
@@ -189,6 +190,18 @@ export default function LabelQCPage() {
     }));
     setEntries((prev) => [...prev, ...newEntries]);
     newEntries.forEach((entry) => extractInto(entry.id, entry.file));
+  };
+
+  const [driveState, setDriveState] = useState<{ busy: boolean; message?: string; error?: boolean }>({ busy: false });
+  const chooseFromDrive = async () => {
+    setDriveState({ busy: true });
+    try {
+      const files = await pickFromDrive((names) => setDriveState({ busy: true, message: `Downloading ${names.join(", ")}…` }));
+      setDriveState({ busy: false });
+      if (files.length) addFiles(files);
+    } catch (e) {
+      setDriveState({ busy: false, error: true, message: e instanceof Error ? e.message : String(e) });
+    }
   };
 
   const removeEntry = (id: number) => {
@@ -434,7 +447,7 @@ export default function LabelQCPage() {
                 <span>
                   {extract.state === "reading" && extract.detail}
                   {extract.state === "ready" && (extract.label.source === "ocr"
-                    ? `Read ${extract.label.charCount.toLocaleString()} characters with OCR. It can misread small or tilted text, so spelling findings are marked Review.${
+                    ? `Read ${extract.label.charCount.toLocaleString()} characters with OCR. It can misread small or tilted text, so check any surprising finding on the label.${
                         extract.label.photoTextPx !== undefined && extract.label.photoTextPx < 10
                           ? ` The text in this photo is very small (about ${Math.round(extract.label.photoTextPx)} px tall), so expect misreads: use a closer or higher-resolution photo, or the print PDF.`
                           : ""
@@ -464,6 +477,21 @@ export default function LabelQCPage() {
             style={{ border: "1.5px dashed var(--border-strong)", borderRadius: 10, padding: "12px 16px", textAlign: "center", cursor: "pointer", color: "var(--text-secondary)", fontSize: 13.5, display: "flex", alignItems: "center", justifyContent: "center", gap: 7 }}
           >
             <Icon name="upload" size={15} /> Add another file (front, back, a second pack…)
+          </div>
+        )}
+
+        {driveConfigured && (
+          <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <button
+              onClick={chooseFromDrive}
+              disabled={driveState.busy}
+              style={{ padding: "8px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "transparent", color: "var(--text-secondary)", fontSize: 13.5, display: "inline-flex", alignItems: "center", gap: 7, cursor: driveState.busy ? "wait" : "pointer" }}
+            >
+              <Icon name="upload" size={15} /> {driveState.busy ? "Opening Google Drive…" : "Choose from Google Drive"}
+            </button>
+            {driveState.message && (
+              <span style={{ fontSize: 13, color: driveState.error ? "var(--accent-red)" : "var(--text-muted)" }}>{driveState.message}</span>
+            )}
           </div>
         )}
 
