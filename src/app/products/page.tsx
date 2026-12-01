@@ -106,7 +106,15 @@ function emptyRDABlock(grammage: number): RDABlock {
 // In edit mode every nutrition column always has a matching RDA block (even if all null),
 // so cells never have to fall back to the "calculated from nearest grammage" interpolation.
 function alignedRda(nutrition: NutritionBlock[], rda: RDABlock[]): RDABlock[] {
-  return nutrition.map((nb) => rda.find((r) => r.grammage === nb.grammage) ?? emptyRDABlock(nb.grammage));
+  return nutrition.map((nb, i) => rdaFor(nutrition, i, rda) ?? { ...emptyRDABlock(nb.grammage), ...(nb.component ? { component: nb.component } : {}) });
+}
+
+// A two-part product (sticks + dip) has two columns of the same weight: the RDA for a column is the one of that weight in
+// the same position among same-weight columns.
+function rdaFor(nutrition: NutritionBlock[], index: number, rda: RDABlock[]): RDABlock | undefined {
+  const nb = nutrition[index];
+  const nth = nutrition.slice(0, index).filter((n) => Math.abs(n.grammage - nb.grammage) < 0.5).length;
+  return rda.filter((r) => Math.abs(r.grammage - nb.grammage) < 0.5)[nth];
 }
 
 function NutritionSection({
@@ -129,10 +137,11 @@ function NutritionSection({
 
   const cancelEdit = () => setEditMode(false);
 
-  const removeColumn = (grammage: number) => {
-    if (grammage === 100) return; // 100g is the standardized reference — always kept
-    setDraftNutrition((prev) => prev.filter((nb) => nb.grammage !== grammage));
-    setDraftRda((prev) => prev.filter((rb) => rb.grammage !== grammage));
+  // in edit mode draftRda is parallel to draftNutrition, so a column is its index in both
+  const removeColumn = (index: number) => {
+    if (draftNutrition[index]?.grammage === 100) return; // 100g is the standardized reference — always kept
+    setDraftNutrition((prev) => prev.filter((_, i) => i !== index));
+    setDraftRda((prev) => prev.filter((_, i) => i !== index));
   };
 
   const addColumn = () => {
@@ -143,25 +152,28 @@ function NutritionSection({
       alert("Enter a valid grammage in grams.");
       return;
     }
-    if (draftNutrition.some((nb) => nb.grammage === grammage)) {
+    if (draftNutrition.some((nb) => nb.grammage === grammage && !nb.component)) {
       alert(`A ${grammage}g column already exists.`);
       return;
     }
-    setDraftNutrition((prev) => [...prev, emptyNutritionBlock(grammage)].sort((a, b) => a.grammage - b.grammage));
-    setDraftRda((prev) => [...prev, emptyRDABlock(grammage)].sort((a, b) => a.grammage - b.grammage));
+    // insert at the same position in both arrays so they stay parallel
+    const at = draftNutrition.findIndex((nb) => nb.grammage > grammage);
+    const pos = at < 0 ? draftNutrition.length : at;
+    setDraftNutrition((prev) => [...prev.slice(0, pos), emptyNutritionBlock(grammage), ...prev.slice(pos)]);
+    setDraftRda((prev) => [...prev.slice(0, pos), emptyRDABlock(grammage), ...prev.slice(pos)]);
   };
 
-  const updateNutrientValue = (grammage: number, key: keyof NutritionBlock, raw: string) => {
+  const updateNutrientValue = (index: number, key: keyof NutritionBlock, raw: string) => {
     const value = raw === "" ? null : parseFloat(raw);
     setDraftNutrition((prev) =>
-      prev.map((nb) => (nb.grammage === grammage ? { ...nb, [key]: value === null || isNaN(value) ? null : value } : nb))
+      prev.map((nb, i) => (i === index ? { ...nb, [key]: value === null || isNaN(value) ? null : value } : nb))
     );
   };
 
-  const updateRdaValue = (grammage: number, key: keyof RDABlock, raw: string) => {
+  const updateRdaValue = (index: number, key: keyof RDABlock, raw: string) => {
     const value = raw === "" ? null : parseFloat(raw);
     setDraftRda((prev) =>
-      prev.map((rb) => (rb.grammage === grammage ? { ...rb, [key]: value === null || isNaN(value) ? null : value } : rb))
+      prev.map((rb, i) => (i === index ? { ...rb, [key]: value === null || isNaN(value) ? null : value } : rb))
     );
   };
 
@@ -246,9 +258,9 @@ function NutritionSection({
                 }}>
                   Nutrient
                 </th>
-                {columns.map((nb) => (
+                {columns.map((nb, ci) => (
                   <th
-                    key={nb.grammage}
+                    key={ci}
                     style={{
                       textAlign: "right", padding: "8px 10px",
                       background: nb.grammage === 100 ? "rgba(6,170,144,0.15)" : "transparent",
@@ -258,11 +270,14 @@ function NutritionSection({
                       minWidth: 70,
                     }}
                   >
+                    {nb.component && (
+                      <div style={{ fontSize: 10, fontWeight: 500, color: "var(--text-muted)", whiteSpace: "nowrap" }}>{nb.component}</div>
+                    )}
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 4 }}>
                       {nb.grammage}g
                       {editMode && nb.grammage !== 100 && (
                         <button
-                          onClick={() => removeColumn(nb.grammage)}
+                          onClick={() => removeColumn(ci)}
                           title="Remove this pack size"
                           aria-label={`Remove ${nb.grammage}g column`}
                           style={{ background: "none", border: "none", color: "var(--accent-red)", cursor: "pointer", padding: 0, lineHeight: 1, display: "inline-flex" }}
@@ -288,11 +303,11 @@ function NutritionSection({
                   <td style={{ padding: "7px 10px", color: "var(--text-secondary)", borderBottom: "1px solid var(--border)" }}>
                     {label}
                   </td>
-                  {columns.map((nb) => {
+                  {columns.map((nb, ci) => {
                     const raw = nb[key];
                     return (
                       <td
-                        key={nb.grammage}
+                        key={ci}
                         style={{
                           padding: "7px 10px", textAlign: "right",
                           color: "var(--text-primary)",
@@ -305,7 +320,7 @@ function NutritionSection({
                           <input
                             type="number"
                             value={raw === null || raw === undefined ? "" : raw}
-                            onChange={(e) => updateNutrientValue(nb.grammage, key, e.target.value)}
+                            onChange={(e) => updateNutrientValue(ci, key, e.target.value)}
                             style={cellInputStyle}
                           />
                         ) : (
@@ -325,9 +340,9 @@ function NutritionSection({
               </tr>
               <tr style={{ background: "var(--bg-elevated)" }}>
                 <td style={{ padding: "4px 10px", color: "var(--text-muted)", fontSize: 10 }} />
-                {columns.map((nb) => (
-                  <td key={nb.grammage} style={{ padding: "4px 10px", textAlign: "right", color: "var(--text-muted)", fontSize: 10, fontWeight: 600, borderBottom: "1px solid var(--border)" }}>
-                    {nb.grammage}g
+                {columns.map((nb, ci) => (
+                  <td key={ci} style={{ padding: "4px 10px", textAlign: "right", color: "var(--text-muted)", fontSize: 10, fontWeight: 600, borderBottom: "1px solid var(--border)" }}>
+                    {nb.component ? `${nb.component} ` : ""}{nb.grammage}g
                   </td>
                 ))}
                 {editMode && <td style={{ borderBottom: "1px solid var(--border)" }} />}
@@ -340,16 +355,16 @@ function NutritionSection({
                     <td style={{ padding: "6px 10px", color: "var(--text-muted)", fontSize: 11, borderBottom: "1px solid var(--border)" }}>
                       {label} %RDA
                     </td>
-                    {columns.map((nb) => {
+                    {columns.map((nb, ci) => {
                       if (editMode) {
-                        const rb = rdaColumns.find((r) => r.grammage === nb.grammage);
+                        const rb = rdaColumns[ci];
                         const val = rb ? (rb[rdaKey] as number | null) : null;
                         return (
-                          <td key={nb.grammage} style={{ padding: "6px 10px", textAlign: "right", borderBottom: "1px solid var(--border)" }}>
+                          <td key={ci} style={{ padding: "6px 10px", textAlign: "right", borderBottom: "1px solid var(--border)" }}>
                             <input
                               type="number"
                               value={val === null || val === undefined ? "" : val}
-                              onChange={(e) => updateRdaValue(nb.grammage, rdaKey, e.target.value)}
+                              onChange={(e) => updateRdaValue(ci, rdaKey, e.target.value)}
                               style={cellInputStyle}
                             />
                           </td>
@@ -357,14 +372,15 @@ function NutritionSection({
                       }
 
                       // Exact match first
-                      const exactBlock = rdaColumns.find((r) => Math.abs(r.grammage - nb.grammage) < 0.5);
+                      const exactBlock = rdaFor(columns, ci, rdaColumns);
                       let pct: number | null = exactBlock ? (exactBlock[rdaKey] as number | null) : null;
                       let isCalculated = false;
 
-                      // No exact match — scale from nearest grammage that has a value
-                      if (pct === null) {
+                      // No exact match — scale from nearest grammage that has a value (only another weight of the same
+                      // component: a dip's %RDA says nothing about the sticks)
+                      if (pct === null && !nb.component) {
                         const source = rdaColumns
-                          .filter((r) => (r[rdaKey] as number | null) !== null)
+                          .filter((r) => (r[rdaKey] as number | null) !== null && !r.component)
                           .reduce<RDABlock | undefined>((best, rb) => {
                             if (!best) return rb;
                             return Math.abs(rb.grammage - nb.grammage) < Math.abs(best.grammage - nb.grammage) ? rb : best;
@@ -380,7 +396,7 @@ function NutritionSection({
 
                       return (
                         <td
-                          key={nb.grammage}
+                          key={ci}
                           style={{
                             padding: "6px 10px", textAlign: "right",
                             color: isCalculated ? "var(--text-muted)" : "var(--text-secondary)",

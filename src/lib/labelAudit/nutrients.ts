@@ -1,7 +1,7 @@
 import { NutritionBlock } from "../types";
 
 export type NutrientDef = {
-  key: keyof NutritionBlock;
+  key: Exclude<keyof NutritionBlock, "component">;
   label: string;
   names: string[];
   unit: string;
@@ -34,7 +34,7 @@ export function describeNutrition(blocks: NutritionBlock[]): string {
         const v = b[n.key];
         return v === null || v === undefined ? null : `${n.label} ${v}${n.unit}`;
       }).filter(Boolean);
-      return `per ${b.grammage}g: ${parts.join(", ")}`;
+      return `${b.component ? `${b.component} ` : ""}per ${b.grammage}g: ${parts.join(", ")}`;
     })
     .join(" | ");
 }

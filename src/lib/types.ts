@@ -1,5 +1,7 @@
 export type NutritionBlock = {
   grammage: number;
+  /** which part of a two-part product this table is for ("Biscuit Sticks", "Caramel Dip"); absent for a single product */
+  component?: string;
   energy_kcal: number;
   protein_g: number;
   carbohydrate_g: number;
@@ -17,6 +19,7 @@ export type NutritionBlock = {
 
 export type RDABlock = {
   grammage: number;
+  component?: string;
   energy_pct: number | null;
   protein_pct: number | null;
   added_sugar_pct: number | null;

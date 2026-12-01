@@ -1284,7 +1284,16 @@ function manufacturerEntries(manufacturer: string): { name: string; address: str
       cur.address = cur.address ? `${cur.address} ${line}` : line;
     }
   }
-  return entries.slice(0, 3);
+  // the sheet lists the manufacturer(s) and the packer/marketer; one company in both places is checked once
+  const seen = new Set<string>();
+  return entries
+    .filter((e) => {
+      const k = `${normalize(e.name)}|${normalize(e.address)}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    })
+    .slice(0, 5);
 }
 
 // connector words and abbreviations that labels often drop or spell differently; not part of what makes an address right

@@ -1,11 +1,9 @@
 /**
- * Google Sheets data layer — backed by a single tab (imported from
- * data/products_export.csv): one row per (product, grammage), with
- * product-level fields repeated across a product's grammage rows.
+ * Google Sheets data layer for the team's product sheet: every tab is a product group ("Launched products", "Nuts", ...),
+ * one row per product, laid out for people (see productSheet.ts for how a row is read).
  *
  * Env vars required:
  *   GOOGLE_SHEETS_SPREADSHEET_ID        — the id in the sheet's URL
- *   GOOGLE_SHEETS_TAB_GID                — the gid= param in the sheet's URL
  *
  * Plus service account credentials, either of:
  *   GOOGLE_SERVICE_ACCOUNT_KEY_BASE64    — (recommended) the whole downloaded
@@ -19,12 +17,12 @@
  *                                          (real "\n" line breaks, or
  *                                          "\\n" escaped — both handled)
  *
- * A product's identity is the (sheet, name) pair — "sheet" here means the
- * product category/grouping column value (e.g. "Launched products"), not
- * the spreadsheet tab.
+ * A product's identity is the (tab, name) pair. The app writes only three things back: a product's Status, its edited
+ * nutrition (as JSON in a "Nutrition JSON" column, which then replaces the free-text nutrition), and new product rows.
  */
 import { google, sheets_v4 } from "googleapis";
 import { Product, NutritionBlock, RDABlock, ProductStatus } from "./types";
+import { Field, SheetRow, columnsOf, nutritionToText, productName, productsFromTab, rdaToText } from "./productSheet";
 
 export type NutritionOverride = { nutrition: NutritionBlock[]; rda: RDABlock[] };
 
@@ -44,22 +42,12 @@ export type NewProduct = {
   mrp: string;
 };
 
-const COLUMNS = [
-  "sheet", "name", "brand_usp", "ingredients", "serving_size_g",
-  "allergens", "shelf_life", "small_pack_g", "large_pack_g",
-  "manufacturer", "mrp", "status", "grammage",
-  "energy_kcal", "protein_g", "carbohydrate_g", "total_sugar_g", "added_sugar_g",
-  "dietary_fibre_g", "total_fat_g", "saturated_fat_g", "unsaturated_fat_g",
-  "trans_fat_g", "cholesterol_mg", "sodium_mg", "calcium_mg",
-  "energy_pct", "protein_pct", "added_sugar_pct", "dietary_fibre_pct",
-  "total_fat_pct", "saturated_fat_pct", "trans_fat_pct", "sodium_pct", "calcium_pct",
-] as const;
-type Column = (typeof COLUMNS)[number];
-const COL_INDEX: Record<Column, number> = Object.fromEntries(
-  COLUMNS.map((c, i) => [c, i])
-) as Record<Column, number>;
-
-const VALID_STATUSES: ProductStatus[] = ["not_launched", "under_review", "needs_verification", "launched"];
+// the header a new tab gets (the "Launched products" layout)
+const STANDARD_HEADER = [
+  "Products", "Brand USP", "Ingredients", "Nutritional info", "Serving Size", "RDA Value %", "Allergen Info",
+  "Preservative Disclaimer", "Shelf Life", "Packaging Info", "Small packet", "Large packet", "Long Description",
+  "Manufacturing name & address", "MRP", "", "", "PKD & MKD by", "Status", "Nutrition JSON",
+];
 
 function requiredEnv(name: string): string {
   const v = process.env[name];
@@ -135,271 +123,6 @@ function a1Quote(title: string): string {
   return `'${title.replace(/'/g, "''")}'`;
 }
 
-let cachedTab: { sheetId: number; title: string } | null = null;
-async function getTab(): Promise<{ sheetId: number; title: string }> {
-  if (cachedTab) return cachedTab;
-  const spreadsheetId = requiredEnv("GOOGLE_SHEETS_SPREADSHEET_ID");
-  const gid = parseInt(requiredEnv("GOOGLE_SHEETS_TAB_GID"), 10);
-  const sheets = getClient();
-  const meta = await sheets.spreadsheets.get({ spreadsheetId });
-  const match = meta.data.sheets?.find((s) => s.properties?.sheetId === gid);
-  if (!match?.properties?.title || match.properties.sheetId == null) {
-    throw new Error(`No sheet tab found with gid=${gid} in spreadsheet ${spreadsheetId}`);
-  }
-  cachedTab = { sheetId: match.properties.sheetId, title: match.properties.title };
-  return cachedTab;
-}
-
-function num(v: string | undefined): number {
-  const n = parseFloat(v ?? "");
-  return isNaN(n) ? 0 : n;
-}
-function numOrNull(v: string | undefined): number | null {
-  if (!v) return null;
-  const n = parseFloat(v);
-  return isNaN(n) ? null : n;
-}
-
-function rowToRecord(row: string[]): Record<Column, string> {
-  const rec = {} as Record<Column, string>;
-  COLUMNS.forEach((c, i) => { rec[c] = row[i] ?? ""; });
-  return rec;
-}
-
-function productRowValues(base: {
-  sheet: string; name: string; brand_usp: string[]; ingredients: string;
-  serving_size_g: number; allergens: string; shelf_life: string;
-  small_pack_g: number | null; large_pack_g: number | null;
-  manufacturer: string; mrp: string; status: ProductStatus;
-}, nb: NutritionBlock, rb: RDABlock | undefined): string[] {
-  const rec: Record<Column, string | number> = {
-    sheet: base.sheet, name: base.name, brand_usp: base.brand_usp.join(" | "),
-    ingredients: base.ingredients, serving_size_g: base.serving_size_g,
-    allergens: base.allergens, shelf_life: base.shelf_life,
-    small_pack_g: base.small_pack_g ?? "", large_pack_g: base.large_pack_g ?? "",
-    manufacturer: base.manufacturer, mrp: base.mrp, status: base.status,
-    grammage: nb.grammage,
-    energy_kcal: nb.energy_kcal, protein_g: nb.protein_g,
-    carbohydrate_g: nb.carbohydrate_g, total_sugar_g: nb.total_sugar_g,
-    added_sugar_g: nb.added_sugar_g ?? "", dietary_fibre_g: nb.dietary_fibre_g ?? "",
-    total_fat_g: nb.total_fat_g, saturated_fat_g: nb.saturated_fat_g ?? "",
-    unsaturated_fat_g: nb.unsaturated_fat_g ?? "", trans_fat_g: nb.trans_fat_g ?? "",
-    cholesterol_mg: nb.cholesterol_mg ?? "", sodium_mg: nb.sodium_mg ?? "",
-    calcium_mg: nb.calcium_mg ?? "",
-    energy_pct: rb?.energy_pct ?? "", protein_pct: rb?.protein_pct ?? "",
-    added_sugar_pct: rb?.added_sugar_pct ?? "", dietary_fibre_pct: rb?.dietary_fibre_pct ?? "",
-    total_fat_pct: rb?.total_fat_pct ?? "", saturated_fat_pct: rb?.saturated_fat_pct ?? "",
-    trans_fat_pct: rb?.trans_fat_pct ?? "", sodium_pct: rb?.sodium_pct ?? "",
-    calcium_pct: rb?.calcium_pct ?? "",
-  };
-  return COLUMNS.map((c) => String(rec[c]));
-}
-
-/** Fetches raw rows plus each row's 1-indexed sheet row number (accounting for the header row). */
-async function fetchRawRows(): Promise<{ header: string[]; rows: { rowNumber: number; values: string[] }[]; title: string }> {
-  const spreadsheetId = requiredEnv("GOOGLE_SHEETS_SPREADSHEET_ID");
-  const { title } = await getTab();
-  const sheets = getClient();
-  const res = await sheets.spreadsheets.values.get({
-    spreadsheetId,
-    range: a1Quote(title),
-  });
-  const values = res.data.values ?? [];
-  if (values.length === 0) return { header: [...COLUMNS], rows: [], title };
-  const [header, ...dataRows] = values;
-  const rows = dataRows.map((values, i) => ({ rowNumber: i + 2, values: values as string[] }));
-  return { header, rows, title };
-}
-
-export async function fetchProductsFromSheet(): Promise<Product[]> {
-  const { rows } = await fetchRawRows();
-  return productsFromRows(rows.map((r) => r.values));
-}
-
-/** Groups the sheet's one-row-per-(product, grammage) data rows (header excluded) into products. */
-export function productsFromRows(rowValues: string[][]): Product[] {
-  type Group = { base: Record<Column, string>; nutrition: NutritionBlock[]; rda: RDABlock[] };
-  const grouped = new Map<string, Group>();
-  const order: string[] = [];
-
-  for (const values of rowValues) {
-    const rec = rowToRecord(values);
-    if (!rec.sheet || !rec.name) continue;
-    const key = `${rec.sheet}\u0000${rec.name}`;
-    if (!grouped.has(key)) {
-      grouped.set(key, { base: rec, nutrition: [], rda: [] });
-      order.push(key);
-    }
-    const entry = grouped.get(key)!;
-    const grammage = num(rec.grammage);
-
-    if (rec.energy_kcal || rec.protein_g || rec.total_fat_g || rec.carbohydrate_g) {
-      entry.nutrition.push({
-        grammage,
-        energy_kcal: num(rec.energy_kcal),
-        protein_g: num(rec.protein_g),
-        carbohydrate_g: num(rec.carbohydrate_g),
-        total_sugar_g: num(rec.total_sugar_g),
-        added_sugar_g: numOrNull(rec.added_sugar_g),
-        dietary_fibre_g: numOrNull(rec.dietary_fibre_g),
-        total_fat_g: num(rec.total_fat_g),
-        saturated_fat_g: numOrNull(rec.saturated_fat_g),
-        unsaturated_fat_g: numOrNull(rec.unsaturated_fat_g),
-        trans_fat_g: numOrNull(rec.trans_fat_g),
-        cholesterol_mg: numOrNull(rec.cholesterol_mg),
-        sodium_mg: numOrNull(rec.sodium_mg),
-        calcium_mg: numOrNull(rec.calcium_mg),
-      });
-    }
-    if (rec.energy_pct || rec.protein_pct || rec.total_fat_pct || rec.sodium_pct) {
-      entry.rda.push({
-        grammage,
-        energy_pct: numOrNull(rec.energy_pct),
-        protein_pct: numOrNull(rec.protein_pct),
-        added_sugar_pct: numOrNull(rec.added_sugar_pct),
-        dietary_fibre_pct: numOrNull(rec.dietary_fibre_pct),
-        total_fat_pct: numOrNull(rec.total_fat_pct),
-        saturated_fat_pct: numOrNull(rec.saturated_fat_pct),
-        trans_fat_pct: numOrNull(rec.trans_fat_pct),
-        sodium_pct: numOrNull(rec.sodium_pct),
-        calcium_pct: numOrNull(rec.calcium_pct),
-      });
-    }
-  }
-
-  return order.map((key, i) => {
-    const { base, nutrition, rda } = grouped.get(key)!;
-    const status = (VALID_STATUSES as string[]).includes(base.status) ? (base.status as ProductStatus) : "not_launched";
-    return {
-      id: `${base.sheet}-${i}-${base.name.slice(0, 20).replace(/\s+/g, "-").toLowerCase()}`,
-      name: base.name,
-      sheet: base.sheet,
-      brand_usp: base.brand_usp ? base.brand_usp.split("|").map((s) => s.trim()).filter(Boolean) : [],
-      ingredients: base.ingredients ?? "",
-      nutrition: nutrition.sort((a, b) => a.grammage - b.grammage),
-      rda: rda.sort((a, b) => a.grammage - b.grammage),
-      serving_size_g: num(base.serving_size_g),
-      allergens: base.allergens ?? "",
-      shelf_life: base.shelf_life ?? "",
-      small_pack_g: numOrNull(base.small_pack_g),
-      large_pack_g: numOrNull(base.large_pack_g),
-      manufacturer: base.manufacturer ?? "",
-      mrp: base.mrp ?? "",
-      status,
-      hasCustomNutrition: false,
-    };
-  });
-}
-
-export async function addProductToSheet(product: NewProduct): Promise<void> {
-  const spreadsheetId = requiredEnv("GOOGLE_SHEETS_SPREADSHEET_ID");
-  const { title } = await getTab();
-  const sheets = getClient();
-
-  const base = { ...product, status: "not_launched" as ProductStatus };
-  const rdaByGram = new Map(product.rda.map((r) => [r.grammage, r]));
-  const values = product.nutrition.map((nb) => productRowValues(base, nb, rdaByGram.get(nb.grammage)));
-
-  await sheets.spreadsheets.values.append({
-    spreadsheetId,
-    range: a1Quote(title),
-    valueInputOption: "USER_ENTERED",
-    insertDataOption: "INSERT_ROWS",
-    requestBody: { values },
-  });
-}
-
-async function findRowsFor(sheetName: string, name: string) {
-  const { rows } = await fetchRawRows();
-  return rows.filter((r) => r.values[COL_INDEX.sheet] === sheetName && r.values[COL_INDEX.name] === name);
-}
-
-export async function updateProductStatusInSheet(
-  sheetName: string,
-  name: string,
-  status: ProductStatus
-): Promise<void> {
-  const spreadsheetId = requiredEnv("GOOGLE_SHEETS_SPREADSHEET_ID");
-  const { title } = await getTab();
-  const matches = await findRowsFor(sheetName, name);
-  if (matches.length === 0) throw new Error(`Product not found: ${sheetName} / ${name}`);
-
-  const sheets = getClient();
-  const statusColLetter = columnLetter(COL_INDEX.status);
-  await sheets.spreadsheets.values.batchUpdate({
-    spreadsheetId,
-    requestBody: {
-      valueInputOption: "USER_ENTERED",
-      data: matches.map((m) => ({
-        range: `${a1Quote(title)}!${statusColLetter}${m.rowNumber}`,
-        values: [[status]],
-      })),
-    },
-  });
-}
-
-export async function updateProductNutritionInSheet(
-  sheetName: string,
-  name: string,
-  override: NutritionOverride | null
-): Promise<void> {
-  if (override === null) {
-    // Single-sheet model: the sheet IS the source of truth, so there is no
-    // separate "original" to revert to. Nothing to do.
-    return;
-  }
-
-  const spreadsheetId = requiredEnv("GOOGLE_SHEETS_SPREADSHEET_ID");
-  const { title, sheetId } = await getTab();
-  const matches = await findRowsFor(sheetName, name);
-  if (matches.length === 0) throw new Error(`Product not found: ${sheetName} / ${name}`);
-
-  const base = matches[0].values;
-  const rowBase = {
-    sheet: sheetName,
-    name,
-    brand_usp: (base[COL_INDEX.brand_usp] ?? "").split("|").map((s) => s.trim()).filter(Boolean),
-    ingredients: base[COL_INDEX.ingredients] ?? "",
-    serving_size_g: num(base[COL_INDEX.serving_size_g]),
-    allergens: base[COL_INDEX.allergens] ?? "",
-    shelf_life: base[COL_INDEX.shelf_life] ?? "",
-    small_pack_g: numOrNull(base[COL_INDEX.small_pack_g]),
-    large_pack_g: numOrNull(base[COL_INDEX.large_pack_g]),
-    manufacturer: base[COL_INDEX.manufacturer] ?? "",
-    mrp: base[COL_INDEX.mrp] ?? "",
-    status: ((VALID_STATUSES as string[]).includes(base[COL_INDEX.status]) ? base[COL_INDEX.status] : "not_launched") as ProductStatus,
-  };
-
-  const rdaByGram = new Map(override.rda.map((r) => [r.grammage, r]));
-  const newValues = override.nutrition.map((nb) => productRowValues(rowBase, nb, rdaByGram.get(nb.grammage)));
-
-  const sheets = getClient();
-
-  // Delete the product's existing rows (descending order so earlier row
-  // numbers stay valid as later ones are removed), then append fresh rows.
-  const deleteRequests = matches
-    .map((m) => m.rowNumber)
-    .sort((a, b) => b - a)
-    .map((rowNumber) => ({
-      deleteDimension: {
-        range: { sheetId, dimension: "ROWS", startIndex: rowNumber - 1, endIndex: rowNumber },
-      },
-    }));
-
-  await sheets.spreadsheets.batchUpdate({
-    spreadsheetId,
-    requestBody: { requests: deleteRequests },
-  });
-
-  await sheets.spreadsheets.values.append({
-    spreadsheetId,
-    range: a1Quote(title),
-    valueInputOption: "USER_ENTERED",
-    insertDataOption: "INSERT_ROWS",
-    requestBody: { values: newValues },
-  });
-}
-
 function columnLetter(index: number): string {
   let n = index + 1;
   let letters = "";
@@ -409,4 +132,143 @@ function columnLetter(index: number): string {
     n = Math.floor((n - 1) / 26);
   }
   return letters;
+}
+
+type Tab = { title: string; header: string[]; rows: SheetRow[] };
+
+async function tabTitles(): Promise<string[]> {
+  const meta = await getClient().spreadsheets.get({
+    spreadsheetId: requiredEnv("GOOGLE_SHEETS_SPREADSHEET_ID"),
+    fields: "sheets.properties(title,hidden)",
+  });
+  return (meta.data.sheets ?? []).filter((s) => !s.properties?.hidden).map((s) => s.properties?.title ?? "").filter(Boolean);
+}
+
+async function readTabs(titles?: string[]): Promise<Tab[]> {
+  const names = titles ?? (await tabTitles());
+  if (!names.length) return [];
+  const res = await getClient().spreadsheets.values.batchGet({
+    spreadsheetId: requiredEnv("GOOGLE_SHEETS_SPREADSHEET_ID"),
+    ranges: names.map(a1Quote),
+  });
+  return (res.data.valueRanges ?? []).map((vr, i) => {
+    const [header = [], ...data] = (vr.values ?? []) as string[][];
+    return { title: names[i], header, rows: data.map((values, k) => ({ rowNumber: k + 2, values })) };
+  });
+}
+
+/** A tab with no ingredients column isn't a product list (a notes or summary tab). */
+function isProductTab(t: Tab): boolean {
+  return columnsOf(t.header).ingredients !== undefined;
+}
+
+export async function fetchProductsFromSheet(): Promise<Product[]> {
+  const tabs = (await readTabs()).filter(isProductTab);
+  return tabs.flatMap((t) => productsFromTab(t.title, t.header, t.rows));
+}
+
+async function readTab(title: string): Promise<Tab> {
+  const [tab] = await readTabs([title]);
+  if (!tab) throw new Error(`No tab named "${title}" in the product sheet`);
+  return tab;
+}
+
+/** The column for a field, adding its header after the last used column if the tab doesn't have it yet. */
+async function ensureColumn(tab: Tab, field: Field, label: string): Promise<number> {
+  const existing = columnsOf(tab.header)[field];
+  if (existing !== undefined) return existing;
+  const index = tab.header.length;
+  await getClient().spreadsheets.values.update({
+    spreadsheetId: requiredEnv("GOOGLE_SHEETS_SPREADSHEET_ID"),
+    range: `${a1Quote(tab.title)}!${columnLetter(index)}1`,
+    valueInputOption: "RAW",
+    requestBody: { values: [[label]] },
+  });
+  tab.header[index] = label;
+  return index;
+}
+
+function productRows(tab: Tab, name: string): SheetRow[] {
+  const rows = tab.rows.filter((r) => productName(r.values[0] ?? "") === name);
+  if (!rows.length) throw new Error(`Product not found: ${tab.title} / ${name}`);
+  return rows;
+}
+
+async function writeCells(tab: Tab, col: number, rows: SheetRow[], value: string): Promise<void> {
+  await getClient().spreadsheets.values.batchUpdate({
+    spreadsheetId: requiredEnv("GOOGLE_SHEETS_SPREADSHEET_ID"),
+    requestBody: {
+      valueInputOption: "RAW",
+      data: rows.map((r) => ({ range: `${a1Quote(tab.title)}!${columnLetter(col)}${r.rowNumber}`, values: [[value]] })),
+    },
+  });
+}
+
+export async function updateProductStatusInSheet(sheetName: string, name: string, status: ProductStatus): Promise<void> {
+  const tab = await readTab(sheetName);
+  const rows = productRows(tab, name);
+  const col = await ensureColumn(tab, "status", "Status");
+  await writeCells(tab, col, rows, status);
+}
+
+/** Saves edited nutrition as JSON, which then replaces the free-text table; null clears it, going back to the text. */
+export async function updateProductNutritionInSheet(sheetName: string, name: string, override: NutritionOverride | null): Promise<void> {
+  const tab = await readTab(sheetName);
+  const rows = productRows(tab, name);
+  const col = await ensureColumn(tab, "json", "Nutrition JSON");
+  // only the first row of a product spanning rows holds it, so a stale copy can't linger on another row
+  await writeCells(tab, col, rows, "");
+  if (override) await writeCells(tab, col, rows.slice(0, 1), JSON.stringify(override));
+}
+
+export async function addProductToSheet(product: NewProduct): Promise<void> {
+  const spreadsheetId = requiredEnv("GOOGLE_SHEETS_SPREADSHEET_ID");
+  const sheets = getClient();
+  if (!(await tabTitles()).includes(product.sheet)) {
+    await sheets.spreadsheets.batchUpdate({ spreadsheetId, requestBody: { requests: [{ addSheet: { properties: { title: product.sheet } } }] } });
+    await sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `${a1Quote(product.sheet)}!A1`,
+      valueInputOption: "RAW",
+      requestBody: { values: [STANDARD_HEADER] },
+    });
+  }
+  const tab = await readTab(product.sheet);
+  if (tab.rows.some((r) => productName(r.values[0] ?? "") === product.name.trim())) {
+    throw new Error(`"${product.name}" is already in ${product.sheet}`);
+  }
+  const statusCol = await ensureColumn(tab, "status", "Status");
+  const jsonCol = await ensureColumn(tab, "json", "Nutrition JSON");
+  const cols = columnsOf(tab.header);
+
+  const cells: Partial<Record<Field, string>> = {
+    usp: product.brand_usp.join("\n"),
+    ingredients: product.ingredients,
+    nutrition: nutritionToText(product.nutrition),
+    serving: product.serving_size_g ? `${product.serving_size_g}g` : "",
+    rda: rdaToText(product.rda),
+    allergens: product.allergens,
+    shelf: product.shelf_life,
+    small: product.small_pack_g ? `${product.small_pack_g}g` : "",
+    large: product.large_pack_g ? `${product.large_pack_g}g` : "",
+    manufacturer: product.manufacturer,
+    mrp: product.mrp,
+  };
+  const row: string[] = new Array(tab.header.length).fill("");
+  row[0] = product.name.trim();
+  for (const [field, value] of Object.entries(cells) as [Field, string][]) {
+    const c = cols[field];
+    if (c !== undefined) row[c] = value;
+  }
+  row[statusCol] = "not_launched";
+  // the text columns are for people; the JSON keeps the exact numbers the app was given
+  row[jsonCol] = JSON.stringify({ nutrition: product.nutrition, rda: product.rda });
+
+  await sheets.spreadsheets.values.append({
+    spreadsheetId,
+    range: a1Quote(product.sheet),
+    valueInputOption: "RAW",
+    insertDataOption: "INSERT_ROWS",
+    requestBody: { values: [row] },
+  });
 }
