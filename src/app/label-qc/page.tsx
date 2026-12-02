@@ -407,6 +407,16 @@ export default function LabelQCPage() {
           )}
         </div>
 
+        <div
+          role="note"
+          style={{ display: "flex", gap: 9, alignItems: "flex-start", padding: "10px 12px", marginBottom: 12, borderRadius: 10, border: "1px solid var(--accent-amber)", background: "var(--tint-1)", fontSize: 13.5, lineHeight: 1.45, color: "var(--text-secondary)" }}
+        >
+          <Icon name="alert-circle" size={17} style={{ color: "var(--accent-amber)", flexShrink: 0, marginTop: 1 }} />
+          <span>
+            <strong style={{ color: "var(--text-primary)" }}>Upload the PDF where you can.</strong> A PDF has the label&apos;s real text, so the checks are more accurate. Photos are read with OCR, which can misread small, tilted or curved text, so confirm any surprising result on the label itself.
+          </span>
+        </div>
+
         {entries.length === 0 && (
           <div
             className="dropzone"
