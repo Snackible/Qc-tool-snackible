@@ -20,6 +20,9 @@ export type AuditReport = {
   notes: string[];
 };
 
+/** Text shorter than this (in the uploaded image's own pixels) is too small to tell one space from two. */
+export const MIN_SPACING_TEXT_PX = 11;
+
 export type LabelItem = {
   s: string;
   x: number;
@@ -28,6 +31,10 @@ export type LabelItem = {
   h: number;
   page: number;
   rotated: boolean;
+  /** OCR only: the pixels show a full stop right after this word, whether or not the recognizer read it */
+  dot?: boolean;
+  /** OCR only: the pixels show a gap about twice a normal space after this word */
+  wideGap?: boolean;
 };
 
 export type ExtractedLabel = {

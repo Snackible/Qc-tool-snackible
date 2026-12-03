@@ -10,7 +10,7 @@ import { preloadPaddleOcr } from "../../lib/labelAudit/paddleOcr";
 import { driveConfigured, pickFromDrive } from "../../lib/googleDrive";
 import { describeNutrition } from "../../lib/labelAudit/nutrients";
 import { PackOption, buildReference, buildVocabulary, packOptionsFor } from "../../lib/labelAudit/reference";
-import { labelHasText, runRulesAudit } from "../../lib/labelAudit/rules";
+import { detectPreset, labelHasText, runRulesAudit } from "../../lib/labelAudit/rules";
 import { AuditReport, CheckStatus, ExtractedLabel, LabelPreset, applyPreset, stepStatus } from "../../lib/labelAudit/types";
 import Icon, { IconName } from "../../components/ui/Icon";
 
@@ -66,7 +66,7 @@ export default function LabelQCPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [preset, setPreset] = useState<LabelPreset>("sticker");
+  const [chosenPreset, setChosenPreset] = useState<LabelPreset | null>(null); // null: pick it from the uploaded label
   const [search, setSearch] = useState("");
   const [showDropdown, setShowDropdown] = useState(false);
   const [selected, setSelected] = useState<Product | null>(null);
@@ -188,6 +188,7 @@ export default function LabelQCPage() {
     const files = Array.from(list);
     if (!files.length) return;
     clearReport();
+    setChosenPreset(null);
     const newEntries: FileEntry[] = files.map((file) => ({
       id: ++nextEntryId.current,
       file,
@@ -212,11 +213,13 @@ export default function LabelQCPage() {
 
   const removeEntry = (id: number) => {
     setEntries((prev) => prev.filter((e) => e.id !== id));
+    setChosenPreset(null);
     clearReport();
   };
 
   const clearFiles = () => {
     setEntries([]);
+    setChosenPreset(null);
     clearReport();
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
@@ -235,6 +238,9 @@ export default function LabelQCPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [entries, allReady]
   );
+
+  const detectedPreset = useMemo(() => (mergedLabel ? detectPreset(mergedLabel) : null), [mergedLabel]);
+  const preset: LabelPreset = chosenPreset ?? detectedPreset ?? "sticker";
 
   const startReport = (r: AuditReport) => {
     setReport(r);
@@ -326,6 +332,9 @@ export default function LabelQCPage() {
       {/* Preset */}
       <div className="surface" style={cardStyle}>
         <h2 style={cardTitle}>What are you checking?</h2>
+        <div aria-live="polite" style={{ fontSize: 13, color: "var(--text-muted)", margin: "-6px 0 10px" }}>
+          {chosenPreset ? "You picked this." : detectedPreset ? `Picked automatically from the upload: ${PRESETS.find((o) => o.id === detectedPreset)!.name}. Tap the other one if that's wrong.` : "This is picked automatically once you upload the label."}
+        </div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8 }}>
           {PRESETS.map((o) => {
             const on = preset === o.id;
@@ -333,7 +342,7 @@ export default function LabelQCPage() {
               <button
                 key={o.id}
                 type="button"
-                onClick={() => { setPreset(o.id); clearReport(); }}
+                onClick={() => { setChosenPreset(o.id); clearReport(); }}
                 aria-pressed={on}
                 style={{ textAlign: "left", padding: "11px 13px", borderRadius: 10, border: `1px solid ${on ? "var(--accent-teal)" : "var(--border)"}`, background: on ? "rgba(6,170,144,0.2)" : "var(--tint-1)", color: "var(--text-primary)" }}
               >

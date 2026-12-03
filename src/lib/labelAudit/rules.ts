@@ -9,9 +9,9 @@ import { flattenItems } from "./flatten";
 import { NUTRIENTS, UNIT_WORDS } from "./nutrients";
 import { AuditReference } from "./reference";
 import { Row, buildRows, buildViews, editDistance, hasWordForm, joinItems, normalize, rowText, singularPhrase, viewsContain, words } from "./textUtils";
-import { AuditCheck, AuditReport, AuditStep, CheckStatus, ExtractedLabel, LabelItem, LabelPreset, STEP_NAMES, applyPreset, combineStatus } from "./types";
+import { AuditCheck, AuditReport, AuditStep, CheckStatus, ExtractedLabel, LabelItem, LabelPreset, STEP_NAMES, MIN_SPACING_TEXT_PX, applyPreset, combineStatus } from "./types";
 
-type Ctx = { rows: Row[]; flat: string; views: string[]; ocr: boolean };
+type Ctx = { rows: Row[]; flat: string; views: string[]; ocr: boolean; tinyText?: boolean };
 
 const MIN_TEXT_CHARS = 40;
 
@@ -450,6 +450,29 @@ function collectNearby(rows: Row[], at: { row: number; item: number }, xMax = In
   return parts.join(" ").replace(/\s+/g, " ").trim();
 }
 
+// ── Double spaces ────────────────────────────────────────────────────────────
+
+function checkSpacing(ctx: Ctx): AuditCheck {
+  const hits: string[] = [];
+  for (const row of ctx.rows) {
+    row.items.forEach((it, i) => {
+      for (const m of findAll(/(\S+)[  ]{2,}(?=(\S+))/, it.s)) hits.push(`between "${m[1]}" and "${m[2]}"`);
+      const next = row.items[i + 1];
+      if (it.wideGap && next && /^[A-Za-z(]/.test(next.s)) hits.push(`between "${it.s}" and "${next.s}"`);
+    });
+  }
+  if (!hits.length && ctx.tinyText) {
+    return { label: "No double spaces", status: "skip", sop_rule: true, note: "The text in this image is too small to tell one space from two. Upload the PDF or a sharper image." };
+  }
+  return {
+    label: "No double spaces",
+    status: hits.length ? (ctx.ocr ? "warn" : "fail") : "pass",
+    sop_rule: true,
+    found: hits.length ? `Double space ${uniq(hits).slice(0, 6).join(", ")}` : undefined,
+    note: hits.length && ctx.ocr ? "Measured from the gap in the image: check it on the label." : undefined,
+  };
+}
+
 // ── Step 6: ingredients ──────────────────────────────────────────────────────
 
 // A component heading ("Pizza Sticks:", "Seasoning :") sits at the start of the list or right after a full stop.
@@ -771,9 +794,12 @@ function checkIngredients(ctx: Ctx, ref: AuditReference, preset: LabelPreset): A
           : [!firstOk ? "List does not start with a capital" : "", allCaps.length ? `ALL CAPS: ${uniq(allCaps).join(", ")}` : ""].filter(Boolean).join("; "),
     });
 
-    // SOP: ends with full stop (each component list, and the CONTAINS statement)
-    const noStop = segments.filter((s) => !/\.\s*$/.test(s.body)).map((s) => s.heading ?? "Ingredient list");
-    const stmtNoStop = statements.some((s) => !/\.\s*$/.test(s));
+    // SOP: ends with full stop (each component list, and the CONTAINS statement). On a photo, a dot seen in the pixels
+    // counts even where the recognizer missed it
+    const dotted = ctx.rows.map((row) => ({ ...row, items: row.items.map((i) => (i.dot ? { ...i, s: i.s.replace(/,?$/, ".") } : i)) }));
+    const stops = ctx.ocr ? splitList(collectBlock(dotted, head, 60, xMax, 40, 7)) : { list, statements };
+    const noStop = (ctx.ocr ? segmentsOf(stops.list, true) : segments).filter((s) => !/\.\s*$/.test(s.body)).map((s) => s.heading ?? "Ingredient list");
+    const stmtNoStop = stops.statements.some((s) => !/\.\s*$/.test(s));
     checks.push({
       label: "Ends with full stop",
       status: noStop.length || stmtNoStop ? (ctx.ocr ? "skip" : "fail") : "pass",
@@ -840,15 +866,6 @@ function checkIngredients(ctx: Ctx, ref: AuditReference, preset: LabelPreset): A
 }
 
 // ── Step 7: nutrition ────────────────────────────────────────────────────────
-
-/** OCR swaps look-alike digits (9/5, 6/0, 8/3) or cuts a number short: one wrong digit, or digits that are a run of the other's. */
-function likelyMisread(got: number, expected: number): boolean {
-  const a = fmt(got).replace(".", "");
-  const b = fmt(expected).replace(".", "");
-  if (a.length === b.length) return Array.from(a).filter((ch, k) => ch !== b[k]).length === 1;
-  const [short, long] = a.length < b.length ? [a, b] : [b, a];
-  return short.length >= 2 && long.includes(short);
-}
 
 function calcStatus(master: number, found: number, floor: number): CheckStatus {
   const diff = Math.abs(master - found);
@@ -1230,6 +1247,12 @@ function checkNutrition(ctx: Ctx, ref: AuditReference, notes: string[]): AuditCh
     const expected = exp as number;
     const entry = found.get(n.key as string);
     if (!entry) {
+      // a figure like "0.1.2" can't be read as a number because the label prints it wrongly
+      const bad = ctx.rows.map(rowText).map((t) => t.match(new RegExp(`\\b(?:${n.names.join("|")})\\b.*?((?:nd|blq|bql)?\\s*[<\\-]?\\s*[\\dod]+\\.\\d*\\.\\d+\\s*(?:mg|mcg|g|kcal)?)`, "i"))).find(Boolean);
+      if (bad) {
+        checks.push({ label: n.label, status: "fail", expected: `${fmt(expected)}${n.unit}`, found: bad[1].trim(), note: "The figure has two decimal points." });
+        continue;
+      }
       checks.push({ label: n.label, status: "warn", expected: `${fmt(expected)}${n.unit}`, found: "Not found in the nutrition table" });
       continue;
     }
@@ -1244,13 +1267,10 @@ function checkNutrition(ctx: Ctx, ref: AuditReference, notes: string[]): AuditCh
       });
       continue;
     }
-    let status = calcStatus(expected, got, n.floor);
+    // no margin: the figure printed has to be the sheet's figure (calcStatus's tolerance only picks which column this is)
+    const status: CheckStatus = Math.abs(got - expected) < 0.0005 ? "pass" : "fail";
     const dev = expected !== 0 ? ((got - expected) / Math.abs(expected)) * 100 : null;
-    let note = status === "pass" || dev === null ? undefined : `${dev >= 0 ? "+" : ""}${dev.toFixed(1)}% vs sheet (closest value in that row of the label)`;
-    if (status === "fail" && ctx.ocr && likelyMisread(got, expected)) {
-      status = "warn";
-      note = "This differs from the sheet by a single digit (or is a cut-off read), which is usually an OCR misread. Check the label.";
-    }
+    const note = status === "pass" || dev === null ? undefined : `${dev >= 0 ? "+" : ""}${dev.toFixed(1)}% vs sheet (closest value in that row of the label)`;
     checks.push({ label: n.label, status, expected: `${fmt(expected)}${n.unit}`, found: `${fmt(got)}${n.unit}`, note });
   }
   checks.push({
@@ -1571,12 +1591,29 @@ function splitNameValue(it: LabelItem): LabelItem[] {
   ];
 }
 
+// things only a whole sticker prints; an NI panel has ingredients and a nutrition table (and maybe an FSSAI number and barcode)
+const STICKER_MARKS = [
+  /\bm\.?r\.?p\b/i,
+  /\bnet\s*(wt|weight|quantity|qty)\b/i,
+  /\b(manufactured|marketed|packed|mfd|mkd|pkd)\b[^.]{0,25}\bby\b/i,
+  /\b(use by|best before|batch|date of (pkg|packing|packaging|mfg|manufactur))/i,
+  /\b(storage|store in)\b/i,
+  /(@|\bwww\.|\bcustomer care\b)/i,
+];
+
+/** Guesses what was uploaded. Only a panel with ingredients or nutrition and almost none of a sticker's other text is "ni". */
+export function detectPreset(label: ExtractedLabel): LabelPreset {
+  const text = label.items.map((i) => i.s).join(" ");
+  const marks = STICKER_MARKS.filter((re) => re.test(text)).length;
+  return /ingredient|nutrition/i.test(text) && marks < 2 ? "ni" : "sticker";
+}
+
 export function runRulesAudit(label: ExtractedLabel, ref: AuditReference, preset: LabelPreset = "sticker"): AuditReport {
   const ocr = label.source === "ocr";
   // OCR of a tilted or handheld photo gives sloping baselines; flatten the word positions so rows line up
   const items = ocr ? flattenItems(label.items.flatMap(splitNameValue)) : label.items;
   const rows = buildRows(items, ocr ? 4.8 : 2.5);
-  const ctx: Ctx = { rows, flat: rows.map(rowText).join(" "), views: buildViews(items, rows), ocr };
+  const ctx: Ctx = { rows, flat: rows.map(rowText).join(" "), views: buildViews(items, rows), ocr, tinyText: ocr && label.photoTextPx !== undefined && label.photoTextPx < MIN_SPACING_TEXT_PX };
   const notes: string[] = [
     ocr
       ? "Checked by the rules engine on text read from the image by OCR (no AI). OCR can misread small, tilted or low-contrast text, so confirm any surprising result on the label itself. Anything it couldn't locate is marked Not checked rather than guessed."
@@ -1588,7 +1625,7 @@ export function runRulesAudit(label: ExtractedLabel, ref: AuditReference, preset
     { step: 3, name: STEP_NAMES[3], checks: checkUsps(ctx, ref) },
     { step: 4, name: STEP_NAMES[4], checks: checkGrammage(ctx, ref) },
     { step: 5, name: STEP_NAMES[5], checks: [{ label: "Description vs USPs", status: "skip", note: "The sheet has no long description to compare. Use AI review for a wording check." }] },
-    { step: 6, name: STEP_NAMES[6], checks: checkIngredients(ctx, ref, preset) },
+    { step: 6, name: STEP_NAMES[6], checks: [...checkIngredients(ctx, ref, preset), checkSpacing(ctx)] },
     { step: 7, name: STEP_NAMES[7], checks: checkNutrition(ctx, ref, notes) },
     { step: 8, name: STEP_NAMES[8], checks: checkServing(ctx, ref) },
     { step: 9, name: STEP_NAMES[9], checks: checkMrp(ctx, ref) },

@@ -6,7 +6,7 @@
 import { paddleWords } from "./paddleOcr";
 import type { ExtractedLabel, LabelItem } from "./types";
 
-type OcrWord = { text: string; confidence: number; bbox: { x0: number; y0: number; x1: number; y1: number } };
+type OcrWord = { text: string; dot?: boolean; wideGap?: boolean; confidence: number; bbox: { x0: number; y0: number; x1: number; y1: number } };
 
 export type OcrProgress = { stage: "loading" | "reading"; pct: number };
 
@@ -121,6 +121,8 @@ export function wordsToItems(words: OcrWord[], canvasHeight: number, page: numbe
   const k = TARGET_TEXT_HEIGHT / median;
   return kept.map((w) => ({
     s: w.text.trim(),
+    dot: w.dot,
+    wideGap: w.wideGap,
     x: w.bbox.x0 * k,
     // PDF y grows upward and rows are matched on y, so flip it; the box centre is steadier than the bottom edge (descenders)
     y: (canvasHeight - (w.bbox.y0 + w.bbox.y1) / 2) * k,

@@ -7,7 +7,9 @@
  * Models are served from /ocr (Apache-2.0 PP-OCR models, converted to ONNX); the ONNX Runtime script and wasm come from a CDN.
  */
 
-export type PaddleWord = { text: string; confidence: number; bbox: { x0: number; y0: number; x1: number; y1: number } };
+import { MIN_SPACING_TEXT_PX } from "./types";
+
+export type PaddleWord = { text: string; dot?: boolean; wideGap?: boolean; confidence: number; bbox: { x0: number; y0: number; x1: number; y1: number } };
 export type PaddleProgress = { stage: "loading" | "reading"; pct: number };
 
 const ORT_VERSION = "1.22.0";
@@ -277,6 +279,132 @@ function cropStrip(img: Uint8ClampedArray, W: number, H: number, box: Box) {
   return { data: out, w: cw };
 }
 
+/**
+ * Whether a line's last mark is a full stop, judged from the pixels: the recognizer often drops a small dot after ")" or
+ * reads it as a comma. Looks for a small blob standing alone on the baseline. At small text sizes a comma can look the
+ * same, so the answer is only used where a list should end, never to rewrite the text.
+ */
+function endsWithDot(img: Uint8ClampedArray, W: number, H: number, box: Box): boolean {
+  const ux = box.tr[0] - box.tl[0];
+  const uy = box.tr[1] - box.tl[1];
+  const k = (Math.hypot(box.bl[0] - box.tl[0], box.bl[1] - box.tl[1]) * 0.4) / Math.hypot(ux, uy); // a little room past the box
+  const strip = cropStrip(img, W, H, { tl: box.tl, bl: box.bl, tr: [box.tr[0] + ux * k, box.tr[1] + uy * k] });
+  const w = strip.w;
+  const h = REC_HEIGHT;
+  const grey = strip.data.subarray(0, w * h);
+  let lo = 1;
+  let hi = -1;
+  for (const v of Array.from(grey)) {
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (hi - lo < 0.4) return false; // too faint to judge
+  const cut = (lo + hi) / 2;
+  let darkCount = 0;
+  for (let p = 0; p < w * h; p++) if (grey[p] < cut) darkCount++;
+  const darkInk = darkCount < (w * h) / 2; // ink is whichever shade there is less of
+  const mask = new Uint8Array(w * h);
+  for (let p = 0; p < w * h; p++) mask[p] = grey[p] < cut === darkInk ? 1 : 0;
+
+  const marks = findComponents(mask, w, h)
+    .filter((pts) => pts.length >= 4)
+    .map((pts) => {
+      let x0 = w;
+      let x1 = 0;
+      let y0 = h;
+      let y1 = 0;
+      for (const p of pts) {
+        const x = p % w;
+        const y = (p - x) / w;
+        x0 = Math.min(x0, x);
+        x1 = Math.max(x1, x);
+        y0 = Math.min(y0, y);
+        y1 = Math.max(y1, y);
+      }
+      return { x0, x1, y0, y1 };
+    })
+    .filter((c) => c.y0 > 0 && c.y1 < h - 1); // table rules and neighbouring lines touch the edges
+  const letters = marks.filter((c) => c.y1 - c.y0 >= h * 0.25);
+  if (letters.length < 2) return false;
+  const median = (v: number[]) => v.sort((a, b) => a - b)[Math.floor(v.length / 2)];
+  const baseline = median(letters.map((c) => c.y1));
+  const textH = baseline - median(letters.map((c) => c.y0));
+  const last = marks.reduce((a, b) => (b.x1 > a.x1 ? b : a));
+  const small = last.x1 - last.x0 + 1 <= textH * 0.35 && last.y1 - last.y0 + 1 <= textH * 0.3;
+  const onBaseline = Math.abs(last.y1 - baseline) <= textH * 0.15;
+  const alone = !marks.some((c) => c !== last && c.x1 >= last.x0 && c.x0 <= last.x1); // not the lower half of ":" or "!"
+  return small && onBaseline && alone;
+}
+
+// a normal space is about a third of the text height; this much more than the label's usual space reads as two spaces
+const DOUBLE_SPACE = 1.55;
+
+/** The longest blank stretch between the middles of two neighbouring words, as a share of the text height. */
+function blankBetween(img: Uint8ClampedArray, W: number, H: number, a: PaddleWord["bbox"], b: PaddleWord["bbox"]): number {
+  const ax = (a.x0 + a.x1) / 2;
+  const bx = (b.x0 + b.x1) / 2;
+  const ay = (a.y0 + a.y1) / 2;
+  const by = (b.y0 + b.y1) / 2;
+  const h = (a.y1 - a.y0 + b.y1 - b.y0) / 2;
+  const tall = h / 0.7; // the same padded height as a detector box
+  const strip = cropStrip(img, W, H, { tl: [ax, ay - tall / 2], tr: [bx, by - tall / 2], bl: [ax, ay + tall / 2] });
+  const w = strip.w;
+  const grey = strip.data.subarray(0, w * REC_HEIGHT);
+  let lo = 1;
+  let hi = -1;
+  for (const v of Array.from(grey)) {
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  const cut = (lo + hi) / 2;
+  let darkCount = 0;
+  for (const v of Array.from(grey)) if (v < cut) darkCount++;
+  const darkInk = darkCount < grey.length / 2;
+  let run = 0;
+  let best = 0;
+  // the top and bottom edges are skipped: neighbouring lines and table rules intrude there
+  for (let x = 0; x < w; x++) {
+    let ink = false;
+    for (let y = 6; y < REC_HEIGHT - 6 && !ink; y++) ink = grey[y * w + x] < cut === darkInk;
+    run = ink ? 0 : run + 1;
+    best = Math.max(best, run);
+  }
+  return best / (REC_HEIGHT * 0.7);
+}
+
+/**
+ * Flags words followed by about two spaces. Gaps are measured in the pixels between neighbouring words, because a double
+ * space often makes the detector split the line into two boxes. Each is compared with the usual space across the label and
+ * on its own line, so wide fonts and justified lines don't count; much wider gaps are separate columns.
+ */
+function markWideGaps(img: Uint8ClampedArray, W: number, H: number, words: PaddleWord[], scale: number) {
+  const mid = (w: PaddleWord) => (w.bbox.y0 + w.bbox.y1) / 2;
+  const tall = (w: PaddleWord) => w.bbox.y1 - w.bbox.y0;
+  const pairs: { word: PaddleWord; next: PaddleWord; gap: number }[] = [];
+  for (const a of words) {
+    const h = tall(a);
+    let next: PaddleWord | null = null;
+    for (const b of words) {
+      if (b === a || b.bbox.x0 + b.bbox.x1 <= a.bbox.x0 + a.bbox.x1) continue;
+      if (Math.abs(mid(b) - mid(a)) > h * 0.4 || Math.max(h, tall(b)) > 1.6 * Math.min(h, tall(b))) continue;
+      if (/^[a-z]$/.test(b.text)) continue; // a stray blob read as one letter
+      if (!next || b.bbox.x0 < next.bbox.x0) next = b;
+    }
+    if (!next || next.bbox.x0 - a.bbox.x1 > h * 2.5) continue;
+    pairs.push({ word: a, next, gap: blankBetween(img, W, H, a.bbox, next.bbox) });
+  }
+  if (pairs.length < 8) return;
+  if (words.map(tall).sort((a, b) => a - b)[Math.floor(words.length / 2)] / scale < MIN_SPACING_TEXT_PX) return;
+  const median = (v: number[]) => v.sort((x, y) => x - y)[Math.floor(v.length / 2)];
+  const usual = median(pairs.map((p) => p.gap));
+  for (const p of pairs) {
+    const line = pairs.filter((o) => o !== p && Math.abs(mid(o.word) - mid(p.word)) <= tall(p.word) * 0.4).map((o) => o.gap);
+    const base = line.length ? Math.max(usual, median(line)) : usual;
+    const text = /[a-zà-ÿ),.]$/.test(p.word.text) && /^[A-Za-z(]/.test(p.next.text);
+    if (text && p.gap >= base * DOUBLE_SPACE && p.gap >= 0.55 && p.gap <= 1.6) p.word.wideGap = true;
+  }
+}
+
 async function recognizeBoxes(m: Models, canvas: HTMLCanvasElement, boxes: Box[], onProgress?: (p: PaddleProgress) => void): Promise<PaddleWord[]> {
   const W = canvas.width;
   const H = canvas.height;
@@ -333,13 +461,17 @@ async function recognizeBoxes(m: Models, canvas: HTMLCanvasElement, boxes: Box[]
       });
       cur = [];
     };
+    const before = words.length;
     for (const c of chars) {
       if (c.ch === " ") flush();
       else cur.push(c);
     }
     flush();
+    const last = words.length > before ? words[words.length - 1] : null;
+    if (last && /[A-Za-z0-9)\]],?$/.test(last.text) && endsWithDot(img, W, H, box)) last.dot = true;
     if (b % 4 === 0) onProgress?.({ stage: "reading", pct: ((b + 1) / boxes.length) * 100 });
   }
+  markWideGaps(img, W, H, words, Number(canvas.dataset.scale) || 1);
   return words;
 }
 
