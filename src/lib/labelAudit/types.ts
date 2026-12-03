@@ -52,6 +52,24 @@ export const STEP_NAMES: Record<number, string> = {
   10: "Addresses",
 };
 
+/** What was uploaded: only the ingredients + nutrition panel, or the whole sticker. */
+export type LabelPreset = "ni" | "sticker";
+
+// ingredients, nutrition and serving size are all an NI panel carries
+const NI_STEPS = [6, 7, 8];
+
+/** Drops the steps (and their findings) that a preset's upload can't contain. */
+export function applyPreset(report: AuditReport, preset: LabelPreset): AuditReport {
+  if (preset === "sticker") return report;
+  const steps = report.steps.filter((s) => NI_STEPS.includes(s.step));
+  return {
+    ...report,
+    steps,
+    overall: combineStatus(steps.flatMap((s) => s.checks.map((c) => c.status))),
+    notes: [...report.notes, "NI preset: only ingredients, nutritional values and serving size are checked. Use the Sticker preset to check name, claims, net weight, MRP and addresses."],
+  };
+}
+
 export function combineStatus(statuses: CheckStatus[]): CheckStatus {
   if (statuses.includes("fail")) return "fail";
   if (statuses.includes("warn")) return "warn";

@@ -11,7 +11,7 @@ import { driveConfigured, pickFromDrive } from "../../lib/googleDrive";
 import { describeNutrition } from "../../lib/labelAudit/nutrients";
 import { PackOption, buildReference, buildVocabulary, packOptionsFor } from "../../lib/labelAudit/reference";
 import { labelHasText, runRulesAudit } from "../../lib/labelAudit/rules";
-import { AuditReport, CheckStatus, ExtractedLabel, stepStatus } from "../../lib/labelAudit/types";
+import { AuditReport, CheckStatus, ExtractedLabel, LabelPreset, applyPreset, stepStatus } from "../../lib/labelAudit/types";
 import Icon, { IconName } from "../../components/ui/Icon";
 
 const LabelPreview = dynamic(() => import("./LabelPreview"), { ssr: false });
@@ -24,6 +24,11 @@ const STATUS_STYLE: Record<CheckStatus, { color: string; bg: string; label: stri
 };
 
 const OCR_SIDE = 3200;
+
+const PRESETS: { id: LabelPreset; name: string; detail: string }[] = [
+  { id: "sticker", name: "Sticker", detail: "The whole label: every check." },
+  { id: "ni", name: "NI", detail: "Ingredients and nutrition table only." },
+];
 
 type ExtractState =
   | { state: "reading"; detail: string }
@@ -61,6 +66,7 @@ export default function LabelQCPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const [preset, setPreset] = useState<LabelPreset>("sticker");
   const [search, setSearch] = useState("");
   const [showDropdown, setShowDropdown] = useState(false);
   const [selected, setSelected] = useState<Product | null>(null);
@@ -241,7 +247,7 @@ export default function LabelQCPage() {
     setRunning("rules");
     setRunError(null);
     try {
-      startReport(runRulesAudit(mergedLabel, buildReference(selected, packGrams, mrpNumber, vocabulary)));
+      startReport(runRulesAudit(mergedLabel, buildReference(selected, packGrams, mrpNumber, vocabulary), preset));
     } catch (e) {
       setRunError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -280,7 +286,7 @@ export default function LabelQCPage() {
         throw new Error(`Server error (${res.status}). ${body.slice(0, 120)}`);
       }
       if (!res.ok || data.error || !data.report) throw new Error(data.error || `Server error (${res.status})`);
-      startReport(data.report);
+      startReport(applyPreset(data.report, preset));
     } catch (e) {
       setRunError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -316,6 +322,28 @@ export default function LabelQCPage() {
           <span>Couldn&apos;t load products. {loadError}</span>
         </div>
       )}
+
+      {/* Preset */}
+      <div className="surface" style={cardStyle}>
+        <h2 style={cardTitle}>What are you checking?</h2>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8 }}>
+          {PRESETS.map((o) => {
+            const on = preset === o.id;
+            return (
+              <button
+                key={o.id}
+                type="button"
+                onClick={() => { setPreset(o.id); clearReport(); }}
+                aria-pressed={on}
+                style={{ textAlign: "left", padding: "11px 13px", borderRadius: 10, border: `1px solid ${on ? "var(--accent-teal)" : "var(--border)"}`, background: on ? "rgba(6,170,144,0.2)" : "var(--tint-1)", color: "var(--text-primary)" }}
+              >
+                <div style={{ fontSize: 14.5, fontWeight: 600 }}>{o.name}</div>
+                <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 2 }}>{o.detail}</div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
 
       {/* Product */}
       <div className="surface" style={cardStyle}>
@@ -519,10 +547,10 @@ export default function LabelQCPage() {
       <div className="surface" style={cardStyle}>
         <h2 style={cardTitle}>Optional details</h2>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
-          <div>
+          {preset === "sticker" && <div>
             <label htmlFor="mrp" style={{ display: "block", fontSize: 13, fontWeight: 500, color: "var(--text-secondary)", marginBottom: 6 }}>Expected MRP (₹), used in step 9</label>
             <input id="mrp" type="number" value={expectedMrp} onChange={(e) => { setExpectedMrp(e.target.value); clearReport(); }} placeholder="Filled from the sheet when available" style={inputStyle} />
-          </div>
+          </div>}
           <div>
             <label htmlFor="ver" style={{ display: "block", fontSize: 13, fontWeight: 500, color: "var(--text-secondary)", marginBottom: 6 }}>Label version or notes (AI review)</label>
             <input id="ver" type="text" value={version} onChange={(e) => setVersion(e.target.value)} placeholder="e.g. v2 Jan 2025" style={inputStyle} />

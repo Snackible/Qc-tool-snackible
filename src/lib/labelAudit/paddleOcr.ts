@@ -217,8 +217,10 @@ async function detectBoxes(m: Models, canvas: HTMLCanvasElement): Promise<Box[]>
       }
     };
     project();
-    if (umax - umin < 1.5 * (vmax - vmin)) {
-      ux = 1; // a roundish blob (a short word): assume it is horizontal
+    // a lone digit in a table cell ("2", "6") is taller than wide: read along its height it comes out sideways ("N", "9"),
+    // so only a long upright blob counts as vertical text
+    if (umax - umin < (Math.abs(uy) > Math.abs(ux) ? 3 : 1.5) * (vmax - vmin)) {
+      ux = 1; // a roundish or short upright blob (a short word, a single digit): assume it is horizontal
       uy = 0;
       project();
     }

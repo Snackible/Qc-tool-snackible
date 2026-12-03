@@ -9,7 +9,7 @@ import { flattenItems } from "./flatten";
 import { NUTRIENTS, UNIT_WORDS } from "./nutrients";
 import { AuditReference } from "./reference";
 import { Row, buildRows, buildViews, editDistance, hasWordForm, joinItems, normalize, rowText, singularPhrase, viewsContain, words } from "./textUtils";
-import { AuditCheck, AuditReport, AuditStep, CheckStatus, ExtractedLabel, LabelItem, STEP_NAMES, combineStatus } from "./types";
+import { AuditCheck, AuditReport, AuditStep, CheckStatus, ExtractedLabel, LabelItem, LabelPreset, STEP_NAMES, applyPreset, combineStatus } from "./types";
 
 type Ctx = { rows: Row[]; flat: string; views: string[]; ocr: boolean };
 
@@ -42,6 +42,10 @@ function checkName(ctx: Ctx, ref: AuditReference): AuditCheck[] {
     return [{ label: "Product name", status: "pass", expected: ref.productName, found: ref.productName }];
   }
   const labelWords = new Set(ctx.views.flatMap((v) => v.split(" ")));
+  const flavoured = ref.productName.match(/^(.+?)\s*\(([^)]+)\)\s*$/);
+  if (flavoured && viewsContain(ctx.views, normalize(flavoured[1])) && words(flavoured[2]).every((w) => hasWordForm(labelWords, w))) {
+    return [{ label: "Product name", status: "pass", expected: ref.productName, found: ref.productName }];
+  }
   // OCR reads accented letters badly ("jalapeño" -> "jalapefio"), so near-misses on longer words count as present
   const present = (w: string) =>
     hasWordForm(labelWords, w) ||
@@ -171,6 +175,28 @@ function checkClaimFigures(core: string, detail: string, ref: AuditReference): A
   };
 }
 
+/** Claims are often stacked in a badge ("NO" over "PALM OIL"): joins each run of words with the ones directly under it. */
+function stackedViews(rows: Row[]): string[] {
+  type Seg = { text: string; x0: number; x1: number; y: number; h: number; page: number };
+  const segs: Seg[] = [];
+  for (const row of rows) {
+    let cur: Seg | null = null;
+    for (const it of row.items) {
+      if (cur && it.x - cur.x1 <= it.h) {
+        cur.text += ` ${it.s}`;
+        cur.x1 = it.x + it.w;
+      } else segs.push((cur = { text: it.s, x0: it.x, x1: it.x + it.w, y: row.y, h: it.h, page: row.page }));
+    }
+  }
+  const under = (a: Seg) => segs.find((b) => b.page === a.page && b.y < a.y && a.y - b.y <= a.h * 2 && Math.min(a.x1, b.x1) > Math.max(a.x0, b.x0));
+  return segs.flatMap((a) => {
+    const b = under(a);
+    if (!b) return [];
+    const c = under(b);
+    return [normalize([a.text, b.text, c?.text ?? ""].join(" "))];
+  });
+}
+
 function checkUsps(ctx: Ctx, ref: AuditReference): AuditCheck[] {
   const checks: AuditCheck[] = [];
   const details = new Map<string, string>();
@@ -184,6 +210,7 @@ function checkUsps(ctx: Ctx, ref: AuditReference): AuditCheck[] {
     })
     .filter((c) => c.length > 1);
   const labelWords = new Set(ctx.views.flatMap((v) => v.split(" ")));
+  const claimViews = [...ctx.views, ...stackedViews(ctx.rows)];
 
   if (claims.length === 0) {
     checks.push({ label: "USPs present", status: "skip", note: "The sheet has no USPs for this product." });
@@ -193,7 +220,7 @@ function checkUsps(ctx: Ctx, ref: AuditReference): AuditCheck[] {
     if (!norm) continue;
     const madeWith = madeWithTarget(claim);
     if (madeWith) {
-      const printed = viewsContain(ctx.views, norm);
+      const printed = viewsContain(claimViews, norm);
       const inSheet = listHas(normalize(ref.ingredients), madeWith);
       const labelList = labelIngredientList(ctx);
       const inLabel = labelList ? listHas(normalize(labelList), madeWith, ctx.ocr) : null;
@@ -219,7 +246,7 @@ function checkUsps(ctx: Ctx, ref: AuditReference): AuditCheck[] {
       }
       continue;
     }
-    if (viewsContain(ctx.views, norm)) {
+    if (viewsContain(claimViews, norm)) {
       checks.push({ label: `Claim: ${claim}`, status: "pass", found: "Present" });
       continue;
     }
@@ -583,7 +610,7 @@ function blockLimit(ctx: Ctx, x0: number, y?: number): number {
   return right.length ? Math.min(...right) - 2 : Infinity;
 }
 
-function checkIngredients(ctx: Ctx, ref: AuditReference): AuditCheck[] {
+function checkIngredients(ctx: Ctx, ref: AuditReference, preset: LabelPreset): AuditCheck[] {
   const checks: AuditCheck[] = [];
   const head = findHeading(ctx.rows, /^ingredients?\b/);
 
@@ -609,8 +636,13 @@ function checkIngredients(ctx: Ctx, ref: AuditReference): AuditCheck[] {
     // "ricebran" in the sheet is "rice bran" on the label, "anticaking" is "anti-caking": two label words written together
     const labelWords = words(text);
     const joined = new Set(labelWords.slice(1).map((w, i) => labelWords[i] + w));
+    // and the other way round: "anti-caking" in the sheet is "anticaking" on the label
+    const sheetWords = words(sheet.list + " " + sheet.statement);
+    const joinedOnLabel = new Set(
+      sheetWords.slice(1).flatMap((w, i) => (hasWordForm(labelTokens, sheetWords[i] + w) ? [sheetWords[i], w] : []))
+    );
     const notPresent = sheetTokens.filter(
-      (w) => !hasWordForm(labelTokens, w) && !hasWordForm(nearbyTokens, w) && !hasWordForm(joined, w) && !nearPresent(w)
+      (w) => !hasWordForm(labelTokens, w) && !hasWordForm(nearbyTokens, w) && !hasWordForm(joined, w) && !joinedOnLabel.has(w) && !nearPresent(w)
     );
     // OCR also leaves damaged fragments of words ("min" for "mint", "suar" for "sugar", "foz" for "soy"): a missing word with
     // such a counterpart on the label (a word the sheet doesn't have) was read badly, which is not the same as being absent
@@ -665,7 +697,10 @@ function checkIngredients(ctx: Ctx, ref: AuditReference): AuditCheck[] {
     const labelComponentCount = segments.filter((s) => s.heading).length;
     if (ref.ingredients.trim() && labelComponentCount <= 1 && sheetSegments.filter((s) => s.heading).length <= 1) {
       const sheetSet = new Set(sheetTokens);
-      let extra = uniq(words(list)).filter((w) => w.length > 1 && !hasWordForm(sheetSet, w) && !damagedBy.has(w)); // (damaged fragments are reported above)
+      const listWords = words(list);
+      const halves = new Set(listWords.slice(1).flatMap((w, i) => (hasWordForm(sheetSet, listWords[i] + w) ? [listWords[i], w] : [])));
+      const sheetJoined = new Set(sheetWords.slice(1).map((w, i) => sheetWords[i] + w));
+      let extra = uniq(listWords).filter((w) => w.length > 1 && !hasWordForm(sheetSet, w) && !halves.has(w) && !hasWordForm(sheetJoined, w) && !damagedBy.has(w)); // (damaged fragments are reported above)
       if (ctx.ocr) {
         // with OCR most "extra" words are damaged copies of sheet words ("suar", "dextr", "powedise") or noise ("foz", "mg"):
         // only a clean word that resembles nothing in the sheet is worth reporting
@@ -741,10 +776,11 @@ function checkIngredients(ctx: Ctx, ref: AuditReference): AuditCheck[] {
     const stmtNoStop = statements.some((s) => !/\.\s*$/.test(s));
     checks.push({
       label: "Ends with full stop",
-      status: noStop.length || stmtNoStop ? "fail" : "pass",
+      status: noStop.length || stmtNoStop ? (ctx.ocr ? "skip" : "fail") : "pass",
       sop_rule: true,
       expected: "A full stop at the end of the list",
-      found: noStop.length || stmtNoStop ? `Missing after: ${[...noStop, stmtNoStop ? "the CONTAINS statement" : ""].filter(Boolean).join(", ")}` : undefined,
+      found: !ctx.ocr && (noStop.length || stmtNoStop) ? `Missing after: ${[...noStop, stmtNoStop ? "the CONTAINS statement" : ""].filter(Boolean).join(", ")}` : undefined,
+      note: ctx.ocr && (noStop.length || stmtNoStop) ? "OCR often misses a small full stop, so this can't be confirmed from a photo. Upload the PDF to check it." : undefined,
     });
 
     // spelling against the words used across the sheet
@@ -767,6 +803,8 @@ function checkIngredients(ctx: Ctx, ref: AuditReference): AuditCheck[] {
   const aText = aHead ? collectBlock(ctx.rows, aHead, ctx.ocr ? 60 : 20, aBlockXMax, 30, ctx.ocr ? 7 : 4) : "";
   if (sheetGroups.size === 0) {
     checks.push({ label: "Allergen declaration", status: "skip", note: "The sheet lists no allergens." });
+  } else if (!aText && preset === "ni") {
+    // an NI panel usually has no allergen statement; it is checked on the sticker
   } else if (!aText) {
     checks.push({ label: "Allergen declaration", status: "warn", expected: ref.allergens.trim(), found: "No 'Allergen' statement found" });
   } else {
@@ -1533,7 +1571,7 @@ function splitNameValue(it: LabelItem): LabelItem[] {
   ];
 }
 
-export function runRulesAudit(label: ExtractedLabel, ref: AuditReference): AuditReport {
+export function runRulesAudit(label: ExtractedLabel, ref: AuditReference, preset: LabelPreset = "sticker"): AuditReport {
   const ocr = label.source === "ocr";
   // OCR of a tilted or handheld photo gives sloping baselines; flatten the word positions so rows line up
   const items = ocr ? flattenItems(label.items.flatMap(splitNameValue)) : label.items;
@@ -1550,7 +1588,7 @@ export function runRulesAudit(label: ExtractedLabel, ref: AuditReference): Audit
     { step: 3, name: STEP_NAMES[3], checks: checkUsps(ctx, ref) },
     { step: 4, name: STEP_NAMES[4], checks: checkGrammage(ctx, ref) },
     { step: 5, name: STEP_NAMES[5], checks: [{ label: "Description vs USPs", status: "skip", note: "The sheet has no long description to compare. Use AI review for a wording check." }] },
-    { step: 6, name: STEP_NAMES[6], checks: checkIngredients(ctx, ref) },
+    { step: 6, name: STEP_NAMES[6], checks: checkIngredients(ctx, ref, preset) },
     { step: 7, name: STEP_NAMES[7], checks: checkNutrition(ctx, ref, notes) },
     { step: 8, name: STEP_NAMES[8], checks: checkServing(ctx, ref) },
     { step: 9, name: STEP_NAMES[9], checks: checkMrp(ctx, ref) },
@@ -1571,12 +1609,12 @@ export function runRulesAudit(label: ExtractedLabel, ref: AuditReference): Audit
     notes.push("Full-stop and capitalisation findings are marked Review because OCR often misreads them. Spelling mistakes, and values that were read and don't match the sheet, are marked Fail.");
   }
 
-  return {
+  return applyPreset({
     product: ref.productName,
     pack_size: ref.packSizeG ? `${fmt(ref.packSizeG)}g` : "pack size not set",
     overall: combineStatus(steps.flatMap((s) => s.checks.map((c) => c.status))),
     steps,
     mode: "rules",
     notes,
-  };
+  }, preset);
 }
